@@ -1,5 +1,10 @@
 # Publishes the fork's image for a release tag.
 #
+# Normally dispatched by fork-release-please.yml once its release PR is
+# merged (release-please owns the version, tag and changelog; this appends the
+# image coordinates to that release). Pushing a tag by hand or dispatching
+# with an existing tag runs the same build.
+#
 # Tags name the upstream release they are based on: <upstream>-overslash.<n>,
 # for example 0.47.1-overslash.1. The tag must sit on top of that upstream
 # tag, or nothing is published. Images go to GHCR, and to Docker Hub when the
@@ -31,6 +36,16 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hosted
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,8 +69,11 @@ jobs:
         with:
           python-version: "3.14"
       - name: Tests
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hosted
         run: |
           uv sync --frozen --all-extras --dev
+          uv pip install --require-hashes --no-deps -r fork/requirements.txt
           uv run pytest -q --tb=short -m "not integration"
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -108,6 +126,7 @@ jobs:
           DOCKERHUB: ${{ steps.dockerhub.outputs.tags }}
         run: |
           {
+            echo "<!-- fork-release images -->"
             echo "Based on upstream [${UPSTREAM}](https://github.com/leshchenko1979/fast-mcp-telegram/releases/tag/${UPSTREAM})."
             echo
             echo "## Image (linux/amd64, linux/arm64)"
@@ -116,9 +135,13 @@ jobs:
             if [ -n "$DOCKERHUB" ]; then echo "- \`${DOCKERHUB_IMAGE}@${DIGEST}\`"; fi
             echo
             echo "Pin the digest, not the tag."
-          } > notes.md
+          } > images.md
           if gh release view "$TAG" > /dev/null 2>&1; then
+            # Keep release-please's changelog; replace an earlier image section.
+            gh release view "$TAG" --json body --jq .body |
+              sed '/<!-- fork-release images -->/,$d' > notes.md
+            { echo; cat images.md; } >> notes.md
             gh release edit "$TAG" --notes-file notes.md
           else
-            gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
+            gh release create "$TAG" --title "$TAG" --notes-file images.md --verify-tag
           fi
