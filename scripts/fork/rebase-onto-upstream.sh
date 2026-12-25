@@ -7,7 +7,8 @@
 # The fork's commits are those on BASE_REF (default origin/master) since the
 # newest upstream release tag below it. They are replayed onto TARGET in
 # branch upstream-rebase/<target>, which is left checked out. Nothing is
-# pushed and BASE_REF is never changed.
+# pushed and BASE_REF is never changed. Onto a release, one more commit sets
+# the release-please base and `Release-As: <target>-overslash.1`.
 #
 # Upstream refs are fetched into their own namespaces (refs/upstream-tags/*,
 # refs/remotes/upstream/*), so upstream can never move a tag of ours.
@@ -88,8 +89,23 @@ if [ "$(git rev-parse "${old_ref}^{commit}")" = "$(git rev-parse "${target_ref}^
   exit 0
 fi
 
+# On a new upstream release, the next fork release is <target>-overslash.1,
+# and release-please must not read upstream's history as ours: one commit
+# sets both (see fork/release-please-config.json and FORK.md).
+mark_release_base() {
+  local cfg=fork/release-please-config.json sha
+  [ -f "$cfg" ] || return 0
+  sha=$(git rev-parse "${target_ref}^{commit}")
+  sed -E "s/(\"last-release-sha\": *)\"[0-9a-f]*\"/\1\"${sha}\"/" "$cfg" > "$cfg.tmp"
+  mv "$cfg.tmp" "$cfg"
+  git add "$cfg"
+  git commit --quiet -m "chore(fork): rebase onto upstream ${target}" \
+    -m "Release-As: ${target}-overslash.1"
+}
+
 git checkout --quiet -B "$branch" "$BASE_REF"
 if git rebase --quiet --onto "$target_ref" "$old_ref" "$branch" >/dev/null 2>&1; then
+  if is_release "$target"; then mark_release_base; fi
   out status rebased
   out conflicts ""
   exit 0

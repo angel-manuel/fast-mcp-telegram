@@ -1,0 +1,61 @@
+name: Fork release-please
+
+# Version + changelog automation for the fork. On every push to master,
+# release-please reads the Conventional Commit messages since the last fork
+# release and keeps a "chore(master): release <upstream>-overslash.<n>" pull
+# request open. Merging it cuts the release: release-please creates the tag
+# and the GitHub release, and this workflow starts `fork-release.yml`, which
+# builds and publishes the images for that tag.
+#
+# Versions are <upstream>-overslash.<n> (prerelease versioning): any fix or
+# feature bumps <n>. A rebase onto a new upstream release carries a
+# `Release-As: <upstream>-overslash.1` commit and moves `last-release-sha`
+# (scripts/fork/rebase-onto-upstream.sh adds both); see FORK.md.
+#
+# `fork-release.yml` is dispatched rather than triggered by its tag rule
+# because tags created with GITHUB_TOKEN do not fire workflow triggers.
+#
+# Requires "Allow GitHub Actions to create and approve pull requests" under
+# Settings → Actions → General; without it the release PR cannot be opened.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write # release-please labels the release PR (`autorelease: *`)
+  pull-requests: write
+
+concurrency:
+  group: fork-release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        id: release
+        with:
+          config-file: fork/release-please-config.json
+          manifest-file: fork/.release-please-manifest.json
+
+  # A job of its own so that a failed dispatch can be re-run: re-running the
+  # release-please job would find the release already cut and skip this.
+  start-image-build:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch fork-release.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref master -f tag="$TAG"
