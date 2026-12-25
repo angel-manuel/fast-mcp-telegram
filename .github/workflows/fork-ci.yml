@@ -21,6 +21,18 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hosted
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hosted
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -29,7 +41,9 @@ jobs:
           python-version: "3.14"
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: |
+          uv sync --frozen --all-extras --dev
+          uv pip install --require-hashes --no-deps -r fork/requirements.txt
 
       - name: Ruff lint
         run: uv run ruff check --output-format=concise
@@ -45,6 +59,16 @@ jobs:
 
   image:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hosted
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -73,3 +97,18 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8000/v1/mcp)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Gateway-Key: $key" localhost:8000/setup)" = 404
           docker rm -f gw
+      - name: Hosted mode on Postgres creates its tables and holds the lock
+        run: |
+          set -eu
+          docker run -d --name gwpg --network host -e PORT=8001 -e HOSTED_MODE=true \
+            -e GATEWAY_KEY="$(openssl rand -hex 32)" -e SESSION_DIR=/tmp/sessions \
+            -e API_ID=1 -e API_HASH=x \
+            -e DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/hosted?sslmode=disable" \
+            fast-mcp-telegram:ci
+          for _ in $(seq 1 30); do curl -fsS localhost:8001/health && break; sleep 1; done
+          docker logs gwpg 2>&1 | grep -q "storage=postgres"
+          docker logs gwpg 2>&1 | grep -q "Hosted mode ready"
+          q() { docker exec "$(docker ps -qf ancestor=postgres:17-alpine)" psql -U postgres -d hosted -tAc "$1"; }
+          test "$(q "select count(*) from pg_tables where tablename in ('hosted_sessions','hosted_session_data')")" = 2
+          test "$(q "select count(*) from pg_locks where locktype = 'advisory' and granted")" = 1
+          docker rm -f gwpg

@@ -51,11 +51,32 @@ def install(mcp: Any) -> Runtime:
     # the hosted registry (SESSION_IDLE_TTL, real last use) replaces it.
     config.inactive_session_days = 0
 
-    store = build_store(
-        config.session_directory,
-        s3=config.s3_session_storage,
-        lease_ttl=settings.lease_ttl_seconds,
-    )
+    if settings.database_url:
+        if config.s3_session_storage:
+            raise HostedConfigError(
+                "set DATABASE_URL (Postgres) or S3_SESSION_STORAGE=true, not both"
+            )
+        from src.hosted.pg import PgStore, install_session_hooks
+
+        store = PgStore(
+            config.session_directory,
+            settings.database_url,
+            lease_ttl=settings.lease_ttl_seconds,
+        )
+        install_session_hooks(store)
+        # Upstream's remote-storage paths (load on connect, write back on
+        # eviction, shutdown) run off this switch; the hooks above make them
+        # store in Postgres.
+        config.s3_session_storage = True
+        config.s3_bucket = "(postgres)"
+        storage = "postgres"
+    else:
+        store = build_store(
+            config.session_directory,
+            s3=config.s3_session_storage,
+            lease_ttl=settings.lease_ttl_seconds,
+        )
+        storage = "s3" if config.s3_session_storage else "disk"
     _runtime = Runtime(
         settings,
         store,
@@ -68,7 +89,7 @@ def install(mcp: Any) -> Runtime:
         settings.max_sessions,
         settings.session_idle_ttl_seconds,
         settings.lock_wait_seconds,
-        "s3" if config.s3_session_storage else "disk",
+        storage,
     )
     return _runtime
 
