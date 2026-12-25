@@ -1,0 +1,124 @@
+# Publishes the fork's image for a release tag.
+#
+# Tags name the upstream release they are based on: <upstream>-overslash.<n>,
+# for example 0.47.1-overslash.1. The tag must sit on top of that upstream
+# tag, or nothing is published. Images go to GHCR, and to Docker Hub when the
+# DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets exist, for linux/amd64 and
+# linux/arm64. The release notes carry the manifest digest to pin.
+name: Fork release
+
+on:
+  push:
+    tags:
+      - "*-overslash.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. 0.47.1-overslash.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/fast-mcp-telegram
+  DOCKERHUB_IMAGE: docker.io/angelmanuel/fast-mcp-telegram
+  PLATFORMS: linux/amd64,linux/arm64
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Check the tag against its upstream base
+        id: base
+        run: |
+          set -eu
+          if ! echo "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-overslash\.[0-9]+$'; then
+            echo "tag must look like 0.47.1-overslash.1, got $TAG"; exit 1
+          fi
+          upstream="${TAG%-overslash.*}"
+          git fetch --quiet --no-tags https://github.com/leshchenko1979/fast-mcp-telegram.git \
+            "+refs/tags/${upstream}:refs/tags/${upstream}"
+          git merge-base --is-ancestor "refs/tags/${upstream}" HEAD
+          echo "upstream=${upstream}" >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+      - name: Tests
+        run: |
+          uv sync --frozen --all-extras --dev
+          uv run pytest -q --tb=short -m "not integration"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Log in to Docker Hub
+        id: dockerhub
+        env:
+          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$USERNAME" ] && [ -n "$TOKEN" ]; then
+            echo "$TOKEN" | docker login docker.io -u "$USERNAME" --password-stdin
+            echo "tags=${DOCKERHUB_IMAGE}:${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Docker Hub secrets: publishing to GHCR only"
+          fi
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          provenance: true
+          sbom: true
+          tags: |
+            ${{ env.GHCR_IMAGE }}:${{ env.TAG }}
+            ${{ steps.dockerhub.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=fast-mcp-telegram
+            org.opencontainers.image.description=fast-mcp-telegram with Overslash's hosted gateway mode, based on upstream ${{ steps.base.outputs.upstream }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.TAG }}
+            org.opencontainers.image.base.name=fast-mcp-telegram:${{ steps.base.outputs.upstream }}
+
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          UPSTREAM: ${{ steps.base.outputs.upstream }}
+          DOCKERHUB: ${{ steps.dockerhub.outputs.tags }}
+        run: |
+          {
+            echo "Based on upstream [${UPSTREAM}](https://github.com/leshchenko1979/fast-mcp-telegram/releases/tag/${UPSTREAM})."
+            echo
+            echo "## Image (linux/amd64, linux/arm64)"
+            echo
+            echo "- \`${GHCR_IMAGE}@${DIGEST}\`"
+            if [ -n "$DOCKERHUB" ]; then echo "- \`${DOCKERHUB_IMAGE}@${DIGEST}\`"; fi
+            echo
+            echo "Pin the digest, not the tag."
+          } > notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
+          fi

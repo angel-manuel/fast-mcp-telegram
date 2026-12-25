@@ -1,0 +1,218 @@
+# Checks for a new upstream release and tries our commits on top of it.
+#
+# It rebases in a separate branch (upstream-rebase/<tag>), runs the tests and
+# reports the outcome in one issue per upstream release. It never resolves a
+# conflict, never touches master and never publishes: adopting a rebase is a
+# person's decision, described in FORK.md and in the issue it opens.
+#
+# Upstream code is untrusted here. Jobs that run it (the tests) hold no
+# write token and no secret; the job that pushes and reports never runs it.
+#
+# Pushing needs the FORK_REBASE_TOKEN secret (fine-grained: contents and
+# workflows write on this repository) when the upstream range changes
+# .github/workflows, which GITHUB_TOKEN may not push. Without it the issue
+# still reports the result and how to recreate the branch locally. A range
+# that adds a new upstream workflow is never pushed (a push with that token
+# would run it): it is reported, to be disabled first.
+name: Upstream rebase
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Upstream tag or branch to rebase onto (default: latest release)"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: upstream-rebase
+  cancel-in-progress: false
+
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.rebase.outputs.status }}
+      old: ${{ steps.rebase.outputs.old }}
+      new: ${{ steps.rebase.outputs.new }}
+      branch: ${{ steps.rebase.outputs.branch }}
+      commits: ${{ steps.rebase.outputs.commits }}
+      conflicts: ${{ steps.rebase.outputs.conflicts }}
+      stopped_at: ${{ steps.rebase.outputs.stopped_at }}
+      new_workflows: ${{ steps.rebase.outputs.new_workflows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase onto upstream
+        id: rebase
+        env:
+          TARGET: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }} # read-only; only for the releases API
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Run the script as it is on master, not as it is on the target.
+          cp scripts/fork/rebase-onto-upstream.sh "$RUNNER_TEMP/rebase.sh"
+          bash "$RUNNER_TEMP/rebase.sh" ${TARGET:+"$TARGET"}
+
+      - name: Bundle the rebased branch
+        if: steps.rebase.outputs.status == 'rebased'
+        env:
+          BRANCH: ${{ steps.rebase.outputs.branch }}
+        run: git bundle create "$RUNNER_TEMP/rebase.bundle" "refs/heads/${BRANCH}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.rebase.outputs.status == 'rebased'
+        with:
+          name: rebase-bundle
+          path: ${{ runner.temp }}/rebase.bundle
+          retention-days: 7
+
+  test:
+    needs: rebase
+    if: needs.rebase.outputs.status == 'rebased'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      result: ${{ steps.test.outputs.result }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rebase-bundle
+          path: ${{ runner.temp }}
+
+      - name: Check out the rebased branch
+        env:
+          BRANCH: ${{ needs.rebase.outputs.branch }}
+        run: git clone --quiet --branch "$BRANCH" "$RUNNER_TEMP/rebase.bundle" .
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - name: Lint and test
+        id: test
+        run: |
+          set +e
+          {
+            uv sync --frozen --all-extras --dev &&
+            uv run ruff check --output-format=concise &&
+            uv run ruff format --check &&
+            uv run pytest -q --tb=short -m "not integration" &&
+            uv run pytest -q --tb=short collector/tests/ -m "not e2e"
+          } > "$RUNNER_TEMP/test.log" 2>&1
+          code=$?
+          tail -n 80 "$RUNNER_TEMP/test.log"
+          echo "result=$([ $code -eq 0 ] && echo passed || echo failed)" >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: [rebase, test]
+    if: always() && needs.rebase.result == 'success' && needs.rebase.outputs.status != 'up_to_date'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    env:
+      STATUS: ${{ needs.rebase.outputs.status }}
+      OLD: ${{ needs.rebase.outputs.old }}
+      NEW: ${{ needs.rebase.outputs.new }}
+      BRANCH: ${{ needs.rebase.outputs.branch }}
+      COMMITS: ${{ needs.rebase.outputs.commits }}
+      CONFLICTS: ${{ needs.rebase.outputs.conflicts }}
+      STOPPED_AT: ${{ needs.rebase.outputs.stopped_at }}
+      NEW_WORKFLOWS: ${{ needs.rebase.outputs.new_workflows }}
+      TESTS: ${{ needs.test.outputs.result }}
+      UPSTREAM_REPO: leshchenko1979/fast-mcp-telegram
+      REPO: ${{ github.repository }}
+      SERVER: ${{ github.server_url }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.rebase.outputs.status == 'rebased'
+        with:
+          name: rebase-bundle
+          path: ${{ runner.temp }}
+
+      # No checkout and nothing from the branch is executed: the bundle's
+      # refs are only fetched and pushed.
+      - name: Push the rebase branch
+        id: push
+        if: needs.rebase.outputs.status == 'rebased' && needs.rebase.outputs.new_workflows == ''
+        env:
+          TOKEN: ${{ secrets.FORK_REBASE_TOKEN || github.token }}
+        run: |
+          set -u
+          case "$BRANCH" in upstream-rebase/*) ;; *) echo "refusing to push $BRANCH"; exit 1 ;; esac
+          git init --quiet repo && cd repo
+          git fetch --quiet "$RUNNER_TEMP/rebase.bundle" "refs/heads/${BRANCH}:refs/heads/${BRANCH}"
+          url="https://x-access-token:${TOKEN}@${SERVER#https://}/${REPO}.git"
+          if git push --quiet --force "$url" "refs/heads/${BRANCH}:refs/heads/${BRANCH}" > "$RUNNER_TEMP/push.log" 2>&1; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            sed "s/${TOKEN}/***/g" "$RUNNER_TEMP/push.log"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+        run: |
+          set -eu
+          title="Upstream ${NEW}: rebase from ${OLD}"
+          {
+            echo "Upstream: https://github.com/${UPSTREAM_REPO}/releases/tag/${NEW}"
+            echo "Run: ${RUN_URL}"
+            echo
+            case "$STATUS" in
+              rebased)
+                echo "**Rebased cleanly**: ${COMMITS} fork commit(s) onto \`${NEW}\`. Tests: **${TESTS:-not run}**."
+                echo
+                if [ "${PUSHED:-false}" = true ]; then
+                  echo "Branch: ${SERVER}/${REPO}/tree/${BRANCH} ([compare](${SERVER}/${REPO}/compare/master...${BRANCH}))"
+                elif [ -n "$NEW_WORKFLOWS" ]; then
+                  echo "The branch was **not pushed** because the upstream range adds workflows (below)."
+                else
+                  echo "The branch was **not pushed** (GITHUB_TOKEN cannot push upstream workflow changes; set FORK_REBASE_TOKEN)."
+                fi
+                echo "Recreate it locally with \`scripts/fork/rebase-onto-upstream.sh ${NEW}\`."
+                ;;
+              conflict)
+                echo "**Conflict**: the rebase stopped at fork commit \`${STOPPED_AT}\` and was aborted. Nothing was resolved."
+                echo
+                echo "Conflicting files: \`${CONFLICTS}\`"
+                echo
+                echo "Resolve by hand following FORK.md (\"Rebasing onto a new upstream release\")."
+                ;;
+              *)
+                echo "**The rebase failed** (status \`${STATUS}\`, at \`${STOPPED_AT}\`) without a merge conflict; see the run log."
+                ;;
+            esac
+            if [ -n "$NEW_WORKFLOWS" ]; then
+              echo
+              echo "**New upstream workflows**: \`${NEW_WORKFLOWS}\`. Disable each (\`gh workflow disable <file>\`) before master moves, unless we want it."
+            fi
+            echo
+            echo "To adopt (a person, after review): see FORK.md. This workflow never moves master."
+          } > body.md
+          existing=$(gh issue list --state open --search "\"${title}\" in:title" --json number,title \
+            --jq "map(select(.title == \"${title}\")) | .[0].number // empty")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi
+
+      - name: Fail on conflict, error or failing tests
+        if: env.STATUS != 'rebased' || env.TESTS != 'passed'
+        run: exit 1
