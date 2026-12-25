@@ -8,8 +8,16 @@ stored file (see ``Runtime.persist_pairing``). ``pairing_complete`` reads that
 state, optionally blocking until it changes.
 
 Statuses: ``awaiting_scan`` (with ``code``, the ``tg://login`` URL to show as
-a QR code), ``success``, ``password_required`` (two-step verification is on),
-``timeout``, ``error``; and ``not_pairing`` when nothing is in flight.
+a QR code), ``success``, ``password_required`` (two-step verification is on
+and no password was supplied), ``password_invalid`` (the supplied one was
+wrong), ``timeout``, ``error``; and ``not_pairing`` when nothing is in flight.
+
+Two-step verification: the caller sends the account's password in the
+``X-Telegram-Password`` header on the pairing calls (the gateway middleware
+hands it to :meth:`PairingManager.offer_password`). It is kept in memory for
+at most one pairing window, used once if Telegram asks for it after the scan
+(Telethon turns it into an SRP proof; the password itself never goes to
+Telegram), and dropped when the pairing ends. It is never stored or logged.
 """
 
 from __future__ import annotations
@@ -25,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
 from telethon.tl.functions.account import GetPasswordRequest
 
 logger = logging.getLogger(__name__)
@@ -33,11 +41,12 @@ logger = logging.getLogger(__name__)
 AWAITING_SCAN = "awaiting_scan"
 SUCCESS = "success"
 PASSWORD_REQUIRED = "password_required"
+PASSWORD_INVALID = "password_invalid"
 TIMEOUT = "timeout"
 ERROR = "error"
 NOT_PAIRING = "not_pairing"
 
-TERMINAL = frozenset({SUCCESS, PASSWORD_REQUIRED, TIMEOUT, ERROR})
+TERMINAL = frozenset({SUCCESS, PASSWORD_REQUIRED, PASSWORD_INVALID, TIMEOUT, ERROR})
 
 SCAN_HELP = (
     "Show `code` as a QR code. On the phone: Telegram > Settings > Devices > "
@@ -46,9 +55,16 @@ SCAN_HELP = (
 )
 
 PASSWORD_HELP = (
-    "This Telegram account has two-step verification enabled, which hosted "
-    "pairing does not support yet. Nothing was stored. Turn two-step "
-    "verification off temporarily, or wait for hosted password support."
+    "This Telegram account has two-step verification enabled and no password "
+    "was supplied, so nothing was stored. Send the account's two-step "
+    "verification password in the X-Telegram-Password header (in Overslash: "
+    "set the service's Telegram 2FA password) and call pairing_start again."
+)
+
+PASSWORD_INVALID_HELP = (
+    "Telegram rejected the two-step verification password, so nothing was "
+    "stored. Correct the password (in Overslash: the service's Telegram 2FA "
+    "password) and call pairing_start again."
 )
 
 ClientFactory = Callable[[Path], Any]
@@ -90,10 +106,14 @@ class Pairing:
             out["instructions"] = SCAN_HELP
         elif self.status == SUCCESS:
             out.update(self.user)
-        elif self.status == PASSWORD_REQUIRED:
+        elif self.status in (PASSWORD_REQUIRED, PASSWORD_INVALID):
             if self.hint:
                 out["hint"] = self.hint
-            out["message"] = PASSWORD_HELP
+            out["message"] = (
+                PASSWORD_HELP
+                if self.status == PASSWORD_REQUIRED
+                else PASSWORD_INVALID_HELP
+            )
         elif self.status == TIMEOUT:
             out["message"] = (
                 "No scan before the pairing window closed. Call pairing_start again."
@@ -139,6 +159,25 @@ class PairingManager:
         self._on_success = on_success
         self._pairings: dict[str, Pairing] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # sid -> (two-step verification password, monotonic expiry).
+        self._passwords: dict[str, tuple[str, float]] = {}
+
+    def offer_password(self, sid: str, password: str) -> None:
+        """Hold ``password`` for ``sid``'s next scan, for one pairing window."""
+        self._passwords[sid] = (password, time.monotonic() + self._ttl)
+
+    def has_password(self, sid: str) -> bool:
+        entry = self._passwords.get(sid)
+        return entry is not None and entry[1] > time.monotonic()
+
+    def _take_password(self, sid: str) -> str | None:
+        entry = self._passwords.pop(sid, None)
+        if entry is None or entry[1] <= time.monotonic():
+            return None
+        return entry[0]
+
+    def forget_password(self, sid: str) -> None:
+        self._passwords.pop(sid, None)
 
     def temp_path(self, sid: str) -> Path:
         """A fresh file per attempt, so an old attempt can never touch a new one's."""
@@ -193,6 +232,8 @@ class PairingManager:
         pairing = self._pairings.pop(sid, None)
         if pairing is None:
             return
+        # A password offered with this call (pairing_start replacing an old
+        # attempt) is kept: it belongs to the new attempt, not this one.
         if pairing.task is not None and not pairing.task.done():
             pairing.task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -203,6 +244,7 @@ class PairingManager:
     async def cancel_all(self) -> None:
         for sid in list(self._pairings):
             await self.cancel(sid)
+        self._passwords.clear()
 
     async def sweep(self) -> None:
         """Drop finished pairings once their window has passed."""
@@ -210,6 +252,10 @@ class PairingManager:
         for sid, p in list(self._pairings.items()):
             if p.finished_at is not None and now > max(p.deadline, p.finished_at + 60):
                 await self.cancel(sid)
+        mono = time.monotonic()
+        for sid, (_, expires) in list(self._passwords.items()):
+            if expires <= mono:
+                del self._passwords[sid]
         for sid, lock in list(self._locks.items()):
             if sid not in self._pairings and not lock.locked():
                 del self._locks[sid]
@@ -236,11 +282,27 @@ class PairingManager:
                     )
                     continue
                 except SessionPasswordNeededError:
-                    hint = ""
-                    with contextlib.suppress(Exception):
-                        hint = ((await client(GetPasswordRequest())).hint or "").strip()
-                    await pairing.update(status=PASSWORD_REQUIRED, hint=hint)
-                    return
+                    password = self._take_password(pairing.sid)
+                    if password is None:
+                        hint = ""
+                        with contextlib.suppress(Exception):
+                            hint = (
+                                (await client(GetPasswordRequest())).hint or ""
+                            ).strip()
+                        await pairing.update(status=PASSWORD_REQUIRED, hint=hint)
+                        return
+                    try:
+                        user = await client.sign_in(password=password)
+                    except PasswordHashInvalidError:
+                        hint = ""
+                        with contextlib.suppress(Exception):
+                            hint = (
+                                (await client(GetPasswordRequest())).hint or ""
+                            ).strip()
+                        await pairing.update(status=PASSWORD_INVALID, hint=hint)
+                        return
+                    finally:
+                        del password
                 await _disconnect(client)
                 try:
                     await self._on_success(pairing.sid, client, user, pairing.temp_path)
@@ -268,6 +330,8 @@ class PairingManager:
                 status=ERROR, error=f"Telegram refused the login ({type(e).__name__})."
             )
         finally:
+            if self._pairings.get(pairing.sid) is pairing:
+                self.forget_password(pairing.sid)
             await _disconnect(client)
             if not keep_file:
                 _unlink(pairing.temp_path)

@@ -154,12 +154,16 @@ def headers(
 
 
 def call_tool(
-    client: TestClient, name: str, args: dict | None = None, token: str = TOKEN_A
+    client: TestClient,
+    name: str,
+    args: dict | None = None,
+    token: str = TOKEN_A,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict:
     """tools/call over Streamable HTTP; returns the JSON-RPC result."""
     resp = client.post(
         "/v1/mcp",
-        headers=headers(token),
+        headers={**headers(token), **(extra_headers or {})},
         json={
             "jsonrpc": "2.0",
             "id": 1,
