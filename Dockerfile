@@ -21,7 +21,7 @@ COPY src/_version.py ./src/_version.py
 # Install uv and sync dependencies from lock file into .venv
 # --no-install-project: install deps only, project source comes from filesystem COPY later
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
-RUN uv sync --frozen --no-dev --no-install-project && \
+RUN uv sync --frozen --no-dev --no-install-project --extra s3 && \
     rm -rf /root/.cache/uv
 
 # Configure .venv as active Python environment
@@ -48,7 +48,8 @@ ENV SERVER_MODE=http-auth \
     HOST=0.0.0.0 \
     PORT=8000 \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    DO_NOT_TRACK=1
 
 # Expose the application's port
 EXPOSE 8000
