@@ -255,6 +255,7 @@ class Runtime:
         Returns whether Telegram confirmed the log-out.
         """
         await self.pairing.cancel(sid)
+        self.pairing.forget_password(sid)
         remote_logout = False
         # Also when the record says unpaired but data exists (e.g. the record
         # write failed after a scan): a stored session is a live device.

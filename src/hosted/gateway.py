@@ -14,6 +14,12 @@ Order of checks for every HTTP request:
 6. On the MCP endpoint an unknown token creates an unpaired session
    (``503 session_limit`` past ``MAX_SESSIONS``). Other routes never create
    sessions, and refuse unpaired ones (``403 not_paired``).
+
+``X-Telegram-Password`` (the account's two-step verification password) is
+taken off every request before anything behind this middleware sees it. On
+the MCP endpoint, for a session that is not paired yet, it is handed to the
+pairing manager, which holds it in memory for one pairing window and uses it
+only if Telegram asks for it after the scan. It is never stored or logged.
 """
 
 from __future__ import annotations
@@ -35,6 +41,9 @@ MCP_PATH = "/v1/mcp"
 MCP_ALIAS = "/mcp"
 HEALTH_PATHS = frozenset({"/health", "/healthz"})
 DISABLED_PREFIXES = ("/setup", "/download-config", "/v1/url_auth")
+PASSWORD_HEADER = b"x-telegram-password"
+# Telegram caps the cloud password well below this; anything longer is not one.
+MAX_PASSWORD_BYTES = 1024
 
 
 def _is_under(path: str, prefix: str) -> bool:
@@ -122,6 +131,36 @@ class HostedGatewayMiddleware:
             await _respond(send, 404, {"error": "not_found"})
             return
 
+        # Off the request before anything else can read or log it.
+        password_raw = _header(scope, PASSWORD_HEADER)
+        if password_raw is not None:
+            scope = {
+                **scope,
+                "headers": [
+                    (k, v)
+                    for k, v in scope.get("headers") or []
+                    if k.lower() != PASSWORD_HEADER
+                ],
+            }
+        password: str | None = None
+        if password_raw:
+            try:
+                password = password_raw.decode("utf-8")
+            except UnicodeDecodeError:
+                password = None
+            if password is None or len(password_raw) > MAX_PASSWORD_BYTES:
+                del password_raw
+                await _respond(
+                    send,
+                    400,
+                    {
+                        "error": "invalid_password_header",
+                        "message": "X-Telegram-Password must be UTF-8, at most 1024 bytes",
+                    },
+                )
+                return
+        del password_raw
+
         if self.runtime.state != READY:
             await _respond(
                 send,
@@ -192,6 +231,14 @@ class HostedGatewayMiddleware:
                 },
             )
             return
+
+        if (
+            password
+            and _is_under(path, MCP_PATH)
+            and not self.runtime.registry.is_paired(sid)
+        ):
+            self.runtime.pairing.offer_password(sid, password)
+        del password
 
         await self.runtime.registry.touch(sid)
 

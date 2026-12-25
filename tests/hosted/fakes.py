@@ -157,6 +157,8 @@ class FakeTelethonClient:
         self.connected = False
         self.scan = asyncio.Event()
         self.scan_result: Any = FakeUser()
+        self.password = "correct horse battery"
+        self.passwords_tried: list[str] = []
         FakeTelethonClient.instances.append(self)
 
     async def connect(self) -> None:
@@ -181,6 +183,15 @@ class FakeTelethonClient:
             hint = "pet name"
 
         return _Pw()
+
+    async def sign_in(self, *, password: str) -> Any:
+        """Two-step verification after a scan: Telethon's SRP check."""
+        from telethon.errors import PasswordHashInvalidError
+
+        self.passwords_tried.append(password)
+        if password != self.password:
+            raise PasswordHashInvalidError(request=None)
+        return FakeUser()
 
     def complete_scan(self, result: Any = None) -> None:
         if result is not None:
