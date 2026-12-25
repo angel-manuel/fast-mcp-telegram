@@ -72,13 +72,34 @@ mode: nothing about tenants goes to upstream's collector.
   Desktop Device. `already_paired` if the session is paired.
 - `pairing_complete(wait_seconds=60)` blocks until the state changes:
   `awaiting_scan` with a **new** `code` when Telegram rotated it, `success`
-  (`user_id`, `username`, `name`), `password_required` (two-step verification,
-  not supported yet — nothing is stored), `timeout`, `error`, or `not_pairing`.
-  A scan completes the pairing even if nobody calls this.
+  (`user_id`, `username`, `name`), `password_required` (two-step verification
+  is on and no password was sent; nothing is stored), `password_invalid`
+  (Telegram rejected it; nothing is stored), `timeout`, `error`, or
+  `not_pairing`. A scan completes the pairing even if nobody calls this.
 - `session_close(confirm=true)` → `{"closed": true, "remote_logout": bool}`.
   Logs out of Telegram (the device disappears from the account) and deletes the
   stored session. The next call with the same token starts a new, unpaired
   session.
+
+### Two-step verification
+
+For an account with two-step verification, send its password in an
+`X-Telegram-Password` header (UTF-8, at most 1024 bytes) on `pairing_start`
+and/or `pairing_complete`. Overslash does this from the instance's optional
+`telegram_2fa_password` credential.
+
+- The middleware takes the header off **every** request before anything else
+  sees it, so no tool, log line or upstream code can read it.
+- Only an unpaired session on `/v1/mcp` keeps it, in memory, for at most one
+  pairing window (`PAIRING_TTL`). It is dropped when the pairing ends, on
+  `session_close`, or when the window passes; never written anywhere.
+- It is used once, only if Telegram asks for it after the scan. Telethon turns
+  it into an SRP proof (`auth.checkPassword`); the password itself never goes
+  to Telegram. A wrong one ends the pairing with `password_invalid` rather
+  than retrying, since Telegram rate-limits wrong guesses.
+
+Telegram docs: [two-step verification (SRP)](https://core.telegram.org/api/srp),
+[QR login](https://core.telegram.org/api/qr-login).
 
 ### One owner per store
 
