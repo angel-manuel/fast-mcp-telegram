@@ -1,0 +1,75 @@
+# The fork's own gate. Upstream's "Build, test and deploy" (deploy.yml) is
+# disabled in this repository because it also builds, pushes and deploys to
+# upstream's infrastructure; this runs the same lint and test steps, plus a
+# build of the image, and publishes nothing. See FORK.md.
+name: Fork CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras --dev
+
+      - name: Ruff lint
+        run: uv run ruff check --output-format=concise
+
+      - name: Ruff format check
+        run: uv run ruff format --check
+
+      - name: Tests (upstream and hosted)
+        run: uv run pytest -q --tb=short -m "not integration"
+
+      - name: Collector tests
+        run: uv run pytest -q --tb=short collector/tests/ -m "not e2e"
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (amd64, not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: fast-mcp-telegram:ci
+      - name: Hosted mode refuses to start without a gateway key
+        run: |
+          set -u
+          if docker run --rm -e HOSTED_MODE=true fast-mcp-telegram:ci > out.log 2>&1; then
+            echo "started without GATEWAY_KEY"; cat out.log; exit 1
+          fi
+          grep -q "needs GATEWAY_KEY" out.log
+      - name: Hosted mode serves a quiet health check and refuses keyless requests
+        run: |
+          set -eu
+          key=$(openssl rand -hex 32)
+          docker run -d --name gw -p 8000:8000 -e HOSTED_MODE=true -e GATEWAY_KEY="$key" \
+            -e SESSION_DIR=/tmp/sessions -e API_ID=1 -e API_HASH=x fast-mcp-telegram:ci
+          for _ in $(seq 1 30); do curl -fsS localhost:8000/health && break; sleep 1; done
+          test "$(curl -fsS localhost:8000/health)" = '{"status": "ok"}'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8000/v1/mcp)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Gateway-Key: $key" localhost:8000/setup)" = 404
+          docker rm -f gw
