@@ -21,6 +21,8 @@ from src.client.connection import (
 )
 from src.config.logging import setup_logging
 from src.config.server_config import cfg
+from src.hosted import app as hosted_app
+from src.hosted import hosted_enabled
 from src.server_components.attachment_routes import register_attachment_routes
 from src.server_components.auth_middleware import UrlTokenMiddleware
 from src.server_components.health import register_health_routes
@@ -136,6 +138,9 @@ async def lifespan(app: FastMCP):
     # Startup: remove orphaned temp files from previous crashes
     _cleanup_orphan_tmp_files(cfg().session_directory)
 
+    # Hosted mode: take the session store's owner lock, load the registry
+    await hosted_app.start()
+
     # Startup: background cleanup
     global _cleanup_task, _telemetry_task
     _cleanup_task = asyncio.create_task(cleanup_loop())
@@ -166,6 +171,9 @@ async def lifespan(app: FastMCP):
     # Evict all cached sessions (handles S3 upload when enabled)
     await cleanup_session_cache()
 
+    # Hosted mode: release the owner lock only after every session is written back
+    await hosted_app.stop()
+
     # Close S3 client after all evictions are done
     if is_s3_enabled():
         await _shutdown_s3()
@@ -187,6 +195,8 @@ register_attachment_routes(mcp)
 register_tools(mcp)
 register_server_card_route(mcp)
 register_mcp_middleware(mcp, config)
+if hosted_enabled():
+    hosted_app.install(mcp)
 
 
 def main():
@@ -203,6 +213,9 @@ def main():
         # Add URL token middleware for clients that can't set headers
         if config.require_auth:
             app = UrlTokenMiddleware(app, config)
+
+        # Hosted mode: gateway key, token hashing and lazy sessions, outermost
+        app = hosted_app.wrap_app(app)
 
         # Run with uvicorn
         import uvicorn
