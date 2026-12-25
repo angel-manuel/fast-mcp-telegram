@@ -191,7 +191,9 @@ def test_raw_token_is_never_stored_or_logged(harness, caplog):
                     assert needle not in key
                     assert needle.encode() not in data
     names = {p.name for p in (harness.dir / "hosted").glob("*.json")}
-    if harness.s3 is None:
+    if harness.database_url:
+        assert SID_A in harness.runtime.registry._records  # checked in test_postgres
+    elif harness.s3 is None:
         assert f"{SID_A}.json" in names
     else:
         assert f"hosted/{SID_A}.json" in harness.s3.objects

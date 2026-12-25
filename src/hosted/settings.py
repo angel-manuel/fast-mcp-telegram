@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -94,6 +94,9 @@ class HostedSettings:
     pairing_ttl_seconds: float = 300.0
     touch_interval_seconds: float = 60.0
     sweep_interval_seconds: float = 60.0
+    # Postgres DSN for session storage (``DATABASE_URL``). Holds a password:
+    # kept out of repr so no log line or traceback can print it.
+    database_url: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> HostedSettings:
@@ -130,8 +133,21 @@ class HostedSettings:
         if not 60 <= pairing_ttl <= 1800:
             raise HostedConfigError("PAIRING_TTL must be between 1m and 30m")
 
+        database_url = _load_secret("DATABASE_URL")
+        if database_url and _env_bool("S3_SESSION_STORAGE"):
+            raise HostedConfigError(
+                "set DATABASE_URL (Postgres) or S3_SESSION_STORAGE=true, not both"
+            )
+        if database_url and not database_url.startswith(
+            ("postgres://", "postgresql://")
+        ):
+            raise HostedConfigError(
+                "DATABASE_URL must be a postgres:// or postgresql:// DSN"
+            )
+
         return cls(
             enabled=True,
+            database_url=database_url,
             gateway_key=key,
             max_sessions=_env_int("MAX_SESSIONS", 20, 1),
             session_idle_ttl_seconds=idle,

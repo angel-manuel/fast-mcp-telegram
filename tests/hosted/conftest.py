@@ -1,8 +1,9 @@
-"""Fixtures for hosted-mode tests: a full app over HTTP, on disk or on fake S3."""
+"""Fixtures for hosted-mode tests: a full app over HTTP, on disk, fake S3 or Postgres."""
 
 from __future__ import annotations
 
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,18 @@ from src.hosted import app as hosted_app
 from src.hosted.settings import hosted_settings
 from src.hosted.tokens import session_id
 from tests.hosted.fakes import FakeS3, FakeTelethonClient
+
+PG_HOOKS = (
+    "configure",
+    "health_check",
+    "close_s3_client",
+    "download",
+    "upload",
+    "delete",
+    "exists",
+)
+# Postgres tests run only against a disposable database: they drop its tables.
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
 
 GATEWAY_KEY = "k" * 16 + "0123456789abcdef0123"  # 36 chars
 TOKEN_A = "tokenA-0123456789abcdefghijklmnopqrstuvwxyzABC"
@@ -33,17 +46,29 @@ class Harness:
     """Builds the hosted app the way server.py does, against one store."""
 
     def __init__(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s3: FakeS3 | None
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        s3: FakeS3 | None,
+        database_url: str | None = None,
     ) -> None:
         self.dir = tmp_path / "sessions"
         self.dir.mkdir(exist_ok=True)
         self.monkeypatch = monkeypatch
         self.s3 = s3
+        self.database_url = database_url
         self.env: dict[str, str] = {
             "HOSTED_MODE": "true",
             "GATEWAY_KEY": GATEWAY_KEY,
             "MAX_SESSIONS": "5",
         }
+        if database_url:
+            self.env["DATABASE_URL"] = database_url
+            from src import s3_session
+
+            # Postgres mode repoints these module hooks; undo it after the test.
+            for name in PG_HOOKS:
+                monkeypatch.setattr(s3_session, name, getattr(s3_session, name))
 
     def configure(self) -> None:
         for k in (
@@ -52,6 +77,8 @@ class Harness:
             "MAX_SESSIONS",
             "PAIRING_TTL",
             "LOCK_LEASE_TTL",
+            "DATABASE_URL",
+            "DATABASE_URL_FILE",
         ):
             self.monkeypatch.delenv(k, raising=False)
         for k, v in self.env.items():
@@ -85,10 +112,18 @@ class Harness:
 
         @asynccontextmanager
         async def lifespan(_app: Any):
+            if self.database_url:
+                from src import s3_session
+
+                await s3_session.health_check()  # as server.py's _init_s3
             await hosted_app.start()
             yield
             await connection.cleanup_session_cache()
             await hosted_app.stop()
+            if self.database_url:
+                from src import s3_session
+
+                await s3_session.close_s3_client()
 
         mcp = FastMCP("test", lifespan=lifespan)
         from src.server_components.attachment_routes import register_attachment_routes
@@ -121,8 +156,8 @@ def make_harness(tmp_path, monkeypatch):
     harnesses: list[Harness] = []
     FakeTelethonClient.instances.clear()
 
-    def _make(s3: FakeS3 | None = None) -> Harness:
-        h = Harness(tmp_path, monkeypatch, s3)
+    def _make(s3: FakeS3 | None = None, database_url: str | None = None) -> Harness:
+        h = Harness(tmp_path, monkeypatch, s3, database_url)
         harnesses.append(h)
         return h
 
@@ -133,10 +168,38 @@ def make_harness(tmp_path, monkeypatch):
     _reset_upstream_state()
 
 
-@pytest.fixture(params=["disk", "s3"])
+@pytest.fixture(params=["disk", "s3", "pg"])
 def harness(request, make_harness):
-    """Each test using this runs once on local disk and once on S3."""
+    """Each test using this runs on local disk, on S3 and (with
+    ``TEST_DATABASE_URL``) on Postgres."""
+    if request.param == "pg":
+        if not TEST_DATABASE_URL:
+            pytest.skip("set TEST_DATABASE_URL to a disposable Postgres")
+        reset_test_database()
+        return make_harness(database_url=TEST_DATABASE_URL)
     return make_harness(FakeS3() if request.param == "s3" else None)
+
+
+def reset_test_database() -> None:
+    """Drop the hosted tables and any connection a failed test left behind."""
+    import asyncio
+
+    import asyncpg
+
+    async def _reset() -> None:
+        conn = await asyncpg.connect(TEST_DATABASE_URL)
+        try:
+            await conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            )
+            await conn.execute(
+                "DROP TABLE IF EXISTS hosted_sessions, hosted_session_data"
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(_reset())
 
 
 def headers(

@@ -23,6 +23,11 @@ COPY src/_version.py ./src/_version.py
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
 RUN uv sync --frozen --no-dev --no-install-project --extra s3 && \
     rm -rf /root/.cache/uv
+# Fork: hosted mode's Postgres store (DATABASE_URL). Pinned outside uv.lock so
+# upstream's lock rebases cleanly; see FORK.md.
+COPY fork/requirements.txt ./fork/requirements.txt
+RUN uv pip install --python /app/.venv/bin/python --require-hashes --no-deps \
+    -r fork/requirements.txt && rm -rf /root/.cache/uv
 
 # Configure .venv as active Python environment
 # uv sync creates .venv by default (no --system flag in current uv 0.11.x)
