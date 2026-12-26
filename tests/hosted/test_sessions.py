@@ -178,3 +178,13 @@ def test_close_works_on_an_unpaired_session(harness):
         assert closed == {"closed": True, "remote_logout": False}
         assert harness.runtime.pairing.get(SID_A) is None
         assert not list(harness.dir.glob("pairing-*"))
+
+
+def test_pairing_works_when_the_session_dir_does_not_exist(harness):
+    """Telethon's working copies need SESSION_DIR on every backend, and a fresh
+    container (``/tmp/sessions`` on Cloud Run) starts without it."""
+    harness.dir.rmdir()
+    with harness.client() as c:
+        started = result_data(call_tool(c, "pairing_start"))
+        assert started["status"] == "awaiting_scan"
+        assert harness.dir.stat().st_mode & 0o777 == 0o700
