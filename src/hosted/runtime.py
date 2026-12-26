@@ -99,6 +99,9 @@ class Runtime:
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
+        # Telethon keeps its working copy here whatever the store, and SQLite
+        # does not create missing directories.
+        self._session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         await self.store.open()
         if self.settings.lock_wait_seconds <= 0:
             try:

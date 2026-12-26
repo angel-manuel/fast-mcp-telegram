@@ -22,6 +22,7 @@ rebase touches few upstream lines.
 | `feat(hosted): two-step verification password for pairing` | none |
 | `feat(hosted): Postgres session storage` | `Dockerfile` (one install step) |
 | `ci: release-please for fork releases` | none |
+| `fix(hosted): create SESSION_DIR at startup on every backend` | none |
 
 Merge pull requests with **rebase merging** only (the repository allows nothing
 else), so every commit stays separate and linear on top of the upstream tag.
@@ -44,7 +45,7 @@ default) and refuses `BOT_API_TOKEN` and `ACL_ENABLED`.
 | `MAX_ACTIVE_SESSIONS` | `10` | Upstream's: connected Telegram clients. Over it the least recently used one is disconnected (and, on S3, written back); its stored session is kept. |
 | `MAX_IDLE_TIME` | `1800` | Upstream's: disconnect clients idle this many seconds (the session is kept). |
 | `S3_SESSION_STORAGE`, `AWS_S3_BUCKET` | off | Store sessions in S3-compatible object storage instead of `SESSION_DIR`. Set `AWS_ENDPOINT_URL` for non-AWS endpoints. The backend must honour conditional writes (`If-None-Match`/`If-Match`; AWS S3, MinIO, Cloudflare R2 do); startup checks and refuses otherwise. |
-| `SESSION_DIR` | `~/.config/fast-mcp-telegram` | Local session directory (also the cache in S3 mode). On Cloud Run use a writable path such as `/tmp/sessions`. |
+| `SESSION_DIR` | `~/.config/fast-mcp-telegram` | Local session directory (only a working copy with S3 or Postgres). Created at startup if missing. On Cloud Run use a writable path such as `/tmp/sessions`. |
 | `API_ID`, `API_HASH` | — | The deployment's Telegram application (my.telegram.org). |
 
 ### What a request goes through
