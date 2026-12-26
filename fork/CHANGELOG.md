@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.1-overslash.2](https://github.com/angel-manuel/fast-mcp-telegram/compare/0.47.1-overslash.1...0.47.1-overslash.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **hosted:** create SESSION_DIR at startup on every backend ([007a4ba](https://github.com/angel-manuel/fast-mcp-telegram/commit/007a4ba17ef42e2ef54d1f7e4e166ac0ab87b86b))
+
 ## [0.47.1-overslash.1](https://github.com/angel-manuel/fast-mcp-telegram/compare/0.47.1-overslash.0...0.47.1-overslash.1) (2026-12-26)
 
 
