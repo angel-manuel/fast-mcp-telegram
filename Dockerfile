@@ -8,8 +8,10 @@
 # wheel, so the build stage needs no compiler.
 FROM python:3.14-alpine
 
-# Install essential runtime dependencies
-RUN apk add --no-cache curl
+# Install essential runtime dependencies. Fork: `apk upgrade` first, so the
+# image takes Alpine security fixes published since the base image was built
+# (busybox, sqlite-libs); Overslash's image scan fails on fixable findings.
+RUN apk upgrade --no-cache && apk add --no-cache curl
 
 WORKDIR /app
 
