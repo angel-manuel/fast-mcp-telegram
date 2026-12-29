@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.1-overslash.3](https://github.com/angel-manuel/fast-mcp-telegram/compare/0.47.1-overslash.2...0.47.1-overslash.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **docker:** apply Alpine security updates over the base image ([470e797](https://github.com/angel-manuel/fast-mcp-telegram/commit/470e79736af5269daaa8c43613bdc42349342faa))
+
 ## [0.47.1-overslash.2](https://github.com/angel-manuel/fast-mcp-telegram/compare/0.47.1-overslash.1...0.47.1-overslash.2) (2026-12-26)
 
 
