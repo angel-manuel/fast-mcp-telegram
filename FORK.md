@@ -23,6 +23,7 @@ rebase touches few upstream lines.
 | `feat(hosted): Postgres session storage` | `Dockerfile` (one install step) |
 | `ci: release-please for fork releases` | none |
 | `fix(hosted): create SESSION_DIR at startup on every backend` | none |
+| `fix(docker): apply Alpine security updates over the base image` | `Dockerfile` (1 line) |
 
 Merge pull requests with **rebase merging** only (the repository allows nothing
 else), so every commit stays separate and linear on top of the upstream tag.
